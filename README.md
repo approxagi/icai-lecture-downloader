@@ -66,6 +66,7 @@ Click **Check for updates** at the top of the extension. If a newer version is a
 | Problem | Fix |
 | --- | --- |
 | Save As popup | Disable the prompt in Chrome download settings. |
+| File saved as `converted_123.mp4` or a random `.m4a` name | Another download/rename extension is overriding file names. Reload the extension after updating; if it persists, disable that extension while downloading. |
 | Start disabled | Open a supported lecture in the same profile. |
 | Only one lecture saved | Check the requested count and Diagnostics. |
 | Audio seems stuck | Check transfer progress; the source may be large. |
