@@ -9,7 +9,19 @@ const wake=(ms=1800)=>{clearTimeout(timer);timer=setTimeout(()=>run(tick).catch(
 const error=(s,note)=>put({...s,mode:'error',note});
 async function closeAudio(){try{if(await chrome.offscreen.hasDocument())await chrome.offscreen.closeDocument()}catch{}}
 async function ensureAudio(){if(!await chrome.offscreen.hasDocument())await chrome.offscreen.createDocument({url:'audio.html',reasons:['BLOBS'],justification:'Extract and save audio from a permitted lecture without re-encoding.'});for(let i=0;i<25;i++){try{const r=await chrome.runtime.sendMessage({type:'audio-ping'});if(r?.ready)return;}catch{}await new Promise(r=>setTimeout(r,200));}throw Error('Audio engine did not become ready. Stop and retry.');}
-async function beginBlob(s,files){const [f,...pending]=files;if(!f)throw Error('Missing prepared media.');if(!f.url.startsWith('blob:'+chrome.runtime.getURL('')))throw Error('Unexpected media blob.');const name=filename(s.title,'https://learning.icai.org/video.mp4').replace(/\.mp4$/,f.kind==='audio'?'.m4a':'.mp4');await put({...s,phase:'starting',kind:f.kind,pending,note:'Requesting save. If Chrome prompts, check Download settings: '+name});const id=await chrome.downloads.download({url:f.url,filename:name,saveAs:false,conflictAction:'uniquify'});await put({...s,phase:'downloading',kind:f.kind,pending,id,note:'Saving '+name});wake();}
+// Other extensions that listen to onDeterminingFilename (e.g. GSTR Auto Downloader) make Chrome discard the
+// filename passed to chrome.downloads.download(), so the file falls back to the server/blob name.
+// We remember the intended name and re-assert it from our own onDeterminingFilename listener.
+const wanted=new Map();
+async function save(url,name){wanted.clear();wanted.set(url,name);try{await chrome.storage.session.set({wanted:{[url]:name}})}catch{}return chrome.downloads.download({url,filename:name,saveAs:false,conflictAction:'uniquify'});}
+chrome.downloads.onDeterminingFilename.addListener((item,suggest)=>{
+ if(item.byExtensionId!==chrome.runtime.id){suggest();return;}
+ const name=wanted.get(item.url)||wanted.get(item.finalUrl);
+ if(name){suggest({filename:name,conflictAction:'uniquify'});return;}
+ chrome.storage.session.get('wanted').then(r=>{const m=r.wanted||{};const n=m[item.url]||m[item.finalUrl];if(n)suggest({filename:n,conflictAction:'uniquify'});else suggest();},()=>suggest());
+ return true;
+});
+async function beginBlob(s,files){const [f,...pending]=files;if(!f)throw Error('Missing prepared media.');if(!f.url.startsWith('blob:'+chrome.runtime.getURL('')))throw Error('Unexpected media blob.');const name=filename(s.title,'https://learning.icai.org/video.mp4').replace(/\.mp4$/,f.kind==='audio'?'.m4a':'.mp4');await put({...s,phase:'starting',kind:f.kind,pending,note:'Requesting save. If Chrome prompts, check Download settings: '+name});const id=await save(f.url,name);await put({...s,phase:'downloading',kind:f.kind,pending,id,note:'Saving '+name});wake();}
 const hash=async u=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(u))),x=>x.toString(16).padStart(2,'0')).join('');
 function inspect(){
  const visible=e=>!!e?.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
@@ -76,9 +88,11 @@ async function tick(){
   if(d.state!=='complete')return error(s,'Download interrupted: '+(d.error||'unknown'));
   if(!(portal(d.finalUrl||d.url)||(d.url||'').startsWith('blob:'+chrome.runtime.getURL('')))||/^(text\/|application\/(json|xml|vnd\.apple\.mpegurl|dash\+xml))/i.test(d.mime||'')||!d.exists||d.fileSize===0)return error(s,'Response may not be a playable video. Queue stopped.');
   const records=(await chrome.storage.local.get('records')).records||{};const old=records[s.title];const entry=typeof old==='number'?{video:old}:old||{};entry[s.kind||'video']=s.id;records[s.title]=entry;await chrome.storage.local.set({records});
+  const misnamed=!/[\\/]ICAI Lectures[\\/]/i.test(d.filename||'');
   if(s.pending?.length){await beginBlob({...s,id:null},s.pending);return;}
   if(s.job)await closeAudio();
-  s={...s,id:null,job:null,pending:[],phase:'advance',advanceDeadline:Date.now()+90000,processed:s.processed+1,saved:s.saved+1,lastTitle:s.title,lastHash:s.hash,note:'Download completed.'};await put(s);
+  wanted.clear();try{await chrome.storage.session.remove('wanted')}catch{}
+  s={...s,id:null,job:null,pending:[],phase:'advance',advanceDeadline:Date.now()+90000,processed:s.processed+1,saved:s.saved+1,lastTitle:s.title,lastHash:s.hash,note:misnamed?'Download completed, but another extension changed the file name/location: '+(d.filename||'').split(/[\\/]/).pop():'Download completed.'};await put(s);
  }
  if(s.mode!=='running')return;
  if(s.processed>=s.limit)return put({...s,mode:'done',note:'Requested lecture count completed.'});
@@ -123,7 +137,7 @@ async function tick(){
  const name=filename(p.title,p.video.url);
  if(needAudio){const job=crypto.randomUUID();await put({...s,title:p.title,hash:h,job,phase:'audio_prepare',transferReceived:0,transferTotal:0,lastActivity:Date.now(),pending:[],audioDeadline:Date.now()+900000,note:'Preparing audio without re-encoding.'});await closeAudio();await ensureAudio();const r=await chrome.runtime.sendMessage({type:'audio-begin',job,url:p.video.url,video:needVideo});if(!r?.ok){await closeAudio();return error(await get(),r?.error||'Audio worker unavailable.');}wake();return;}
  await put({...s,title:p.title,hash:h,kind:'video',phase:'starting',note:'Requesting download. If Chrome prompts for a location, check Download settings.'});
- const id=await chrome.downloads.download({url:p.video.url,filename:name,saveAs:false,conflictAction:'uniquify'});
+ const id=await save(p.video.url,name);
  await put({...s,title:p.title,hash:h,phase:'downloading',id,note:'Downloading '+name});wake();
  }catch(e){await error(await get(),String(e.message||e).replace(/https?:\/\/\S+/g,'[URL omitted]'))}
 }
@@ -132,7 +146,7 @@ chrome.runtime.onMessage.addListener((m,sender,reply)=>{if(sender.id!==chrome.ru
  if(['audio-progress','audio-ready','audio-error'].includes(m.type)){if(sender.url!==chrome.runtime.getURL('audio.html')||s.job!==m.job||s.phase!=='audio_prepare'||!['running','paused'].includes(s.mode))return {};if(m.type==='audio-progress'){await put({...s,note:m.note,transferReceived:m.received||0,transferTotal:m.totalBytes||0,lastActivity:Date.now()});return {};}if(m.type==='audio-error'){await closeAudio();await error(s,m.error);return {};}await beginBlob(s,m.files);return {};}
  if(m.type==='status'){let d;if(s.id!=null)[d]=await chrome.downloads.search({id:s.id});return {state:s,progress:d?{received:d.bytesReceived,total:d.totalBytes,status:d.state}:null};}
  if(m.type==='inspect'){const p=await scan(m.tabId);return {title:p.title,eligible:!!p.video&&!p.blocked,blocked:p.blocked,help:p.help,details:p.details,filename:p.video&&!p.blocked?filename(p.title,p.video.url):''};}
- if(m.type==='start'){if(!m.authorized)throw Error('Confirm offline copying permission.');if(!m.video&&!m.audio)throw Error('Choose video or audio.');if(['running','paused'].includes(s.mode)||s.id!=null)throw Error('Stop existing queue first.');if(!portal((await chrome.tabs.get(m.tabId)).url))throw Error('Open the ICAI lecture tab.');s=await put({...initial,mode:'running',video:!!m.video,audio:!!m.audio,tabId:m.tabId,limit:Math.min(87,Math.max(1,Math.floor(Number(m.limit)||1))),deadline:Date.now()+90000,note:'Scanning current lecture.'});await chrome.alarms.create('icai12',{periodInMinutes:0.5});wake(0);}
+ if(m.type==='start'){if(!m.authorized)throw Error('Confirm offline copying permission.');if(!m.video&&!m.audio)throw Error('Choose video or audio.');if(['running','paused'].includes(s.mode)||s.id!=null)throw Error('Stop existing queue first.');if(!portal((await chrome.tabs.get(m.tabId)).url))throw Error('Open the ICAI lecture tab.');await chrome.storage.local.remove('records');s=await put({...initial,mode:'running',video:!!m.video,audio:!!m.audio,tabId:m.tabId,limit:Math.min(87,Math.max(1,Math.floor(Number(m.limit)||1))),deadline:Date.now()+90000,note:'Scanning current lecture.'});await chrome.alarms.create('icai12',{periodInMinutes:0.5});wake(0);}
  if(m.type==='pause'&&s.mode==='running')s=await put({...s,mode:'paused',note:'Paused; existing download may finish.'});
  if(m.type==='resume'&&s.mode==='paused'){s=await put({...s,mode:'running',deadline:Date.now()+90000,note:'Resuming.'});wake(0);}
  if(m.type==='stop'){if(s.phase==='audio_prepare')await closeAudio();s=await put({...s,mode:'stopped',id:null,job:null,pending:[],note:'Stopped. Started downloads continue in Chrome.'});}
